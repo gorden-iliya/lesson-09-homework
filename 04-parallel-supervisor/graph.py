@@ -85,19 +85,35 @@ FINALIZE_PROMPT = (
     "answering."
 )
 
+MAX_ROUNDS = 2
+
+REVIEW_PROMPT = (
+    "You review evidence gathered by a specialist team. Decide 'enough' if it is "
+    "sufficient to answer the request, otherwise 'need_more'. For 'need_more', write a "
+    "short follow-up instruction telling the specialists which facts to look up next. They "
+    "can only search the knowledge base, employee_records, subscriptions and policies; they "
+    "cannot contact the employee, so never ask the employee details."
+)
+
+class Review(BaseModel):
+    decision: Literal["enough", "need_more"]
+    follow_up_request: str = Field(
+        default="",
+        description="Sharper request for the team; empty when 'enough'."
+    )
+
+class SupervisorState(TypedDict):
+    request: str
+    plan: list[str]
+    findings: Annotated[list, operator.add] # reducer: parallel workers append here
+    round: int                              # new: starts at 1
+    follow_up_request: str                  # new: non-empty means "run another round"
+    answer: str
 
 class Plan(BaseModel):
     workers: list[Literal["knowledge", "records", "eligibility"]] = Field(
         description="The specialists to consult for this request."
     )
-
-
-class SupervisorState(TypedDict):
-    request: str
-    plan: list[str]
-    findings: Annotated[list, operator.add]  # reducer: parallel workers append here
-    answer: str
-
 
 def trace(node: str, message: str) -> None:
     """Same labelled tracing as Exercise 2, so the two shapes can be read side by side.
@@ -174,13 +190,44 @@ def build_graph(tools: list):
         trace("finalize", "state: answer written")
         return {"answer": result["messages"][-1].content}
 
+    async def review(state: SupervisorState) -> dict:
+        """ Decide whether the evidence is enough, or write a sharper request. """
+        if state["round"] >= MAX_ROUNDS:
+            trace("review", "round limit reached -> finalize")
+            return {"follow_up_request": ""}
+        evidence = "\n\n".join(f"[{f['agent']}]\n{f['summary']}" for f in state['findings'])
+        verdict = await model.with_structured_output(Review).ainvoke([
+            SystemMessage(REVIEW_PROMPT),
+            HumanMessage(f"Request: {state['request']}\n\nEvidence:\n{evidence}"),
+        ])
+        trace("review", f"round {state['request']}: {verdict.decision}")
+        if verdict.decision == "enough":
+            return {"follow_up_request": ""}
+        return {
+            "round": state["round"] + 1,
+            "follow_up_request": verdict.follow_up_request or "Gather the missing details.",
+        }
+
+    def after_review(state: SupervisorState) -> str | list[Send]:
+        """ Finalize, or send the follow-up to the SAME specialists. """
+        if not state["follow_up_request"]:
+            return "finalize"
+        trace("review", f"asking the same team again: {state["follow_up_request"]}")
+        # Workers don't remember round onem so include the original request too.
+        request = f"{state['request']}\n\nFollow-up: {state['follow_up_request']}"
+        # state["plan"] still holds the original team, which is how the same specialists run again.
+        return [Send("worker", {"name": n, "request": request}) for n in state["plan"]]
+    
     graph = StateGraph(SupervisorState)
     graph.add_node("plan", plan)
     graph.add_node("worker", worker)
     graph.add_node("finalize", finalize)
     graph.add_edge(START, "plan")
     graph.add_conditional_edges("plan", dispatch, ["worker"])
-    graph.add_edge("worker", "finalize")  # fan-in barrier: waits for every worker
+    # graph.add_edge("worker", "finalize")  # fan-in barrier: waits for every worker
+    graph.add_node("review", review)
+    graph.add_edge("worker", "review") # fan-in barrier: waits for every worker
+    graph.add_conditional_edges("review", after_review, ["worker", "finalize"])
     graph.add_edge("finalize", END)
     return graph.compile()
 
@@ -195,7 +242,8 @@ async def main() -> None:
     print(f"You: {question}\n")
 
     # findings starts empty: it is the accumulator operator.add appends into.
-    initial = {"request": question, "plan": [], "findings": []}
+    initial = {"request": question, "plan": [], "findings": [],
+               "round": 1, "follow_up_request": ""}
     trace("start", f"state: plan = {initial['plan']}   findings = {initial['findings']}")
 
     started = time.perf_counter()
