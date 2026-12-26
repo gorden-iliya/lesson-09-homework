@@ -1,0 +1,28 @@
+# Postgres + pgvector for Lesson 7 — one container, one named volume.
+#   docker compose up -d --wait     # start (waits for the healthcheck)
+#   docker compose down             # stop, KEEP the data
+#   docker compose down -v          # stop and DELETE the data
+#
+# Host port 5433 (not 5432) so it never collides with a Postgres you already run.
+# Image tag is pinned: pgvector 0.8.1 on Postgres 17. 0.8.x is what gives us
+# hnsw.iterative_scan, which 02-filtering/prefilter_demo.py is about.
+services:
+  pgvector:
+    image: pgvector/pgvector:0.8.1-pg17
+    container_name: novaops-pgvector
+    environment:
+      POSTGRES_USER: novaops
+      POSTGRES_PASSWORD: novaops     # local teaching DB, bound to localhost only
+      POSTGRES_DB: novaops
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - novaops_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U novaops -d novaops"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  novaops_pgdata:
