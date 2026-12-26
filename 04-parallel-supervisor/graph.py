@@ -252,6 +252,10 @@ async def main() -> None:
     # The point of the fan-out, stated as a number: running the specialists in one
     # parallel superstep costs the SLOWEST of them, not their sum.
     times = [f["seconds"] for f in result["findings"]]
+    team = len(result["plan"]) # all the workers
+    slowest = sum(max(times[i:i + team]) for i in range(0, len(times), team))
+    trace("done", f"{result['round']} round(s): the specialists cost {slowest:.1f}s (the slowest "
+          f"of each round), not {sum(times):.1f}s (all of them added up)")
     trace("done", f"{len(times)} findings merged, {elapsed:.1f}s total")
     trace("done", f"the specialists cost {max(times):.1f}s (the slowest one), "
                   f"not {sum(times):.1f}s (all of them added up)")
