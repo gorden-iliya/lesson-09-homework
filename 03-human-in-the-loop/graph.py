@@ -22,12 +22,18 @@ Run (with the MCP server running in another terminal):
 """
 
 import asyncio
-import random
+# import random
+from pathlib import Path
 import sys
 from typing import Annotated, Literal, TypedDict
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
-from langgraph.checkpoint.memory import InMemorySaver
+# from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+DB_PATH = str(Path(__file__).with_name("checkpoints.db"))
+THREAD_ID = "webex-access-E010" # fixed, so `resume` can find the paused run
+
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
@@ -43,7 +49,7 @@ class AgentState(TypedDict):
     messages: Annotated[list, add_messages]
 
 
-def build_graph(tools: list):
+def build_graph(tools: list, checkpointer):
     model = get_model().bind_tools(tools)
 
     def call_model(state: AgentState) -> dict:
@@ -84,7 +90,7 @@ def build_graph(tools: list):
     graph.add_conditional_edges("model", should_continue, {"review": "review", END: END})
     graph.add_edge("run_tools", "model")
     # A checkpointer is REQUIRED for interrupt/resume — it's what makes the pause durable.
-    return graph.compile(checkpointer=InMemorySaver())
+    return graph.compile(checkpointer=checkpointer)
 
 
 def ask_human(payload: dict) -> dict:
@@ -111,42 +117,51 @@ async def show_checkpoint(app, config: dict) -> None:
     print(f"      state     : {len(snapshot.values.get('messages', []))} messages")
     print(f"      next node : {snapshot.next}   <- parked here, mid-run")
     print(f"      written   : {snapshot.created_at}")
-    # InMemorySaver keeps this in RAM, so it dies with the process. Swap in a persistent
-    # checkpointer and the same snapshot is still there next week (homework task 3).
-    print(f"      storage   : {type(app.checkpointer).__name__} (in RAM — gone when this process exits)")
+    print(f"      storage   : {type(app.checkpointer).__name__} (on disk - survives a restart)")
 
-
-async def run(app, question: str, thread_id: str) -> dict:
-    """Drive the graph, pausing for a human whenever it interrupts."""
-    config = {"configurable": {"thread_id": thread_id}}
-    payload = {"messages": [SystemMessage(SYSTEM_PROMPT), HumanMessage(question)]}
-    while True:
-        result = await app.ainvoke(payload, config=config)
-        interrupts = result.get("__interrupt__")
-        if not interrupts:
-            return result
-        await show_checkpoint(app, config)
-        payload = Command(resume=ask_human(interrupts[0].value))
-
-
-async def main() -> None:
-    tools = await load_tools()
-    app = build_graph(tools)
-    question = (
-        " ".join(sys.argv[1:]).strip()
-        or "I'm E010 and Webex says I'm not licensed — can you help?"
+async def start(app, config: dict, question: str) -> None:
+    """Run until the approval interrupt, then exit."""
+    if (await app.aget_state(config)).next:
+        print("An approval is already pending. Run: python graph.py resume")
+        return
+    await app.checkpointer.adelete_thread(THREAD_ID) # clear a previous finished run
+    result = await app.ainvoke(
+        {"messages": [SystemMessage(SYSTEM_PROMPT), HumanMessage(question)]}, config=config
     )
-    print(f"You: {question}")
+    if result.get("__interrupt__"):
+        await show_checkpoint(app, config)
+        print("\nPaused for approval. Continue with: python graph.py resume")
+    else:
+        print(f"\nAssistant:\n{result['messages'][-1].content}")
 
-    # The thread_id names this conversation, and it is the ONLY way back to a paused run:
-    # the checkpointer files everything under it, so a resume must already know it. A
-    # random uuid works here because InMemorySaver dies with the process — but give it a
-    # shape you could actually look up later (a case number, a ticket id), because the
-    # moment the checkpoint outlives the process (homework task 3) an id nobody recorded
-    # is a workflow nobody can finish.
-    result = await run(app, question, thread_id=f"agent_case_{random.randint(0, 99)}")
+async def resume(app, config: dict) -> None:
+    """Reopen the saved checkpoint and continue with the human's decision."""
+    pending = (await app.aget_state(config)).interrupts
+    if not pending:
+        print("Nothing to resume. Run: python graph.py start")
+        return
+    while pending:
+        result = await app.ainvoke(Command(resume=ask_human(pending[0].value)), config=config)
+        pending = result.get("__interrupt__")
     print(f"\nAssistant:\n{result['messages'][-1].content}")
 
+async def main() -> None:
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode not in {"start", "resume"}:
+        sys.exit("Usage: python graph.ph start ['question'] | resume")
+
+    config = {"configurable": {"thread_id": THREAD_ID}}
+    tools = await load_tools()
+    async with AsyncSqliteSaver.from_conn_string(DB_PATH) as saver:
+        app = build_graph(tools, saver)
+        if mode == "resume":
+            await resume(app, config)
+        else:
+            question = (
+                " ".join(sys.argv[2:]).strip()
+                or "I'm E010 and Webex says I'm not licensed - can you help?"
+            )
+            await start(app, config, question)
 
 if __name__ == "__main__":
     asyncio.run(main())
