@@ -148,7 +148,7 @@ async def resume(app, config: dict) -> None:
 async def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     if mode not in {"start", "resume"}:
-        sys.exit("Usage: python graph.ph start ['question'] | resume")
+        sys.exit("Usage: python graph.py start ['question'] | resume")
 
     config = {"configurable": {"thread_id": THREAD_ID}}
     tools = await load_tools()
